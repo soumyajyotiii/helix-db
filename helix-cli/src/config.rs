@@ -25,6 +25,15 @@ pub struct ProjectConfig {
         deserialize_with = "deserialize_path"
     )]
     pub queries: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_runtime: Option<ContainerRuntimeConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerRuntimeConfig {
+    Docker,
+    Podman,
 }
 
 fn default_queries_path() -> PathBuf {

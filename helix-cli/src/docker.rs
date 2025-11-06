@@ -4,15 +4,94 @@ use crate::utils::print_status;
 use eyre::{Result, eyre};
 use std::process::{Command, Output};
 
+/// Supported container runtimes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerRuntime {
+    Docker,
+    Podman,
+}
+
+impl ContainerRuntime {
+    /// Get the command name for this runtime
+    pub fn command(&self) -> &'static str {
+        match self {
+            ContainerRuntime::Docker => "docker",
+            ContainerRuntime::Podman => "podman",
+        }
+    }
+
+    /// Get the compose command for this runtime
+    pub fn compose_command(&self) -> Vec<&'static str> {
+        match self {
+            ContainerRuntime::Docker => vec!["compose"],
+            ContainerRuntime::Podman => vec!["compose"],
+        }
+    }
+
+    /// Get the display name for this runtime
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ContainerRuntime::Docker => "Docker",
+            ContainerRuntime::Podman => "Podman",
+        }
+    }
+}
+
 pub struct DockerManager<'a> {
     project: &'a ProjectContext,
+    runtime: ContainerRuntime,
 }
 
 pub const HELIX_DATA_DIR: &str = "/data";
 
 impl<'a> DockerManager<'a> {
+    /// Create a new DockerManager with automatic runtime detection
+    /// Will use the runtime specified in helix.toml if present, otherwise auto-detect
     pub fn new(project: &'a ProjectContext) -> Self {
-        Self { project }
+        let runtime = if let Some(config_runtime) = project.config.project.container_runtime {
+            match config_runtime {
+                crate::config::ContainerRuntimeConfig::Docker => ContainerRuntime::Docker,
+                crate::config::ContainerRuntimeConfig::Podman => ContainerRuntime::Podman,
+            }
+        } else {
+            Self::detect_runtime().unwrap_or(ContainerRuntime::Docker)
+        };
+        Self { project, runtime }
+    }
+
+    /// Create a new DockerManager with a specific runtime
+    pub fn with_runtime(project: &'a ProjectContext, runtime: ContainerRuntime) -> Self {
+        Self { project, runtime }
+    }
+
+    /// Detect which container runtime is available
+    /// Prefers Docker if both are available, but returns Podman if only Podman is available
+    pub fn detect_runtime() -> Option<ContainerRuntime> {
+        // First check for Docker
+        if Self::is_runtime_available(ContainerRuntime::Docker) {
+            return Some(ContainerRuntime::Docker);
+        }
+
+        // Fall back to Podman if Docker is not available
+        if Self::is_runtime_available(ContainerRuntime::Podman) {
+            return Some(ContainerRuntime::Podman);
+        }
+
+        None
+    }
+
+    /// Check if a specific container runtime is available
+    fn is_runtime_available(runtime: ContainerRuntime) -> bool {
+        Command::new(runtime.command())
+            .args(["--version"])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Get the current runtime being used
+    pub fn runtime(&self) -> ContainerRuntime {
+        self.runtime
     }
 
     // === CENTRALIZED NAMING METHODS ===
@@ -77,53 +156,63 @@ impl<'a> DockerManager<'a> {
         format!("{project_name}_net")
     }
 
-    // === CENTRALIZED DOCKER COMMAND EXECUTION ===
+    // === CENTRALIZED CONTAINER COMMAND EXECUTION ===
 
-    /// Run a docker command with consistent error handling
+    /// Run a container command with consistent error handling
     pub fn run_docker_command(&self, args: &[&str]) -> Result<Output> {
-        let output = Command::new("docker")
+        let runtime_cmd = self.runtime.command();
+        let output = Command::new(runtime_cmd)
             .args(args)
             .output()
-            .map_err(|e| eyre!("Failed to run docker {}: {e}", args.join(" ")))?;
+            .map_err(|e| eyre!("Failed to run {} {}: {e}", runtime_cmd, args.join(" ")))?;
         Ok(output)
     }
 
-    /// Run a docker compose command with proper project naming
+    /// Run a container compose command with proper project naming
     fn run_compose_command(&self, instance_name: &str, args: Vec<&str>) -> Result<Output> {
         let workspace = self.project.instance_workspace(instance_name);
         let project_name = self.compose_project_name(instance_name);
+        let runtime_cmd = self.runtime.command();
 
         let mut full_args = vec!["--project-name", &project_name];
         full_args.extend(args);
 
-        let output = Command::new("docker")
-            .arg("compose")
+        let mut cmd = Command::new(runtime_cmd);
+        cmd.args(self.runtime.compose_command())
             .args(&full_args)
-            .current_dir(&workspace)
+            .current_dir(&workspace);
+
+        let output = cmd
             .output()
-            .map_err(|e| eyre!("Failed to run docker compose {}: {e}", full_args.join(" ")))?;
+            .map_err(|e| eyre!("Failed to run {} compose {}: {e}", runtime_cmd, full_args.join(" ")))?;
         Ok(output)
     }
 
-    /// Check if Docker is installed and running
+    /// Check if a container runtime (Docker or Podman) is installed and running
     pub fn check_docker_available() -> Result<()> {
-        let output = Command::new("docker")
+        let runtime = Self::detect_runtime()
+            .ok_or_else(|| eyre!("No container runtime (Docker or Podman) found. Please install Docker or Podman."))?;
+
+        let runtime_cmd = runtime.command();
+        let display_name = runtime.display_name();
+
+        let output = Command::new(runtime_cmd)
             .args(["--version"])
             .output()
-            .map_err(|_| eyre!("Docker is not installed or not available in PATH"))?;
+            .map_err(|_| eyre!("{} is not installed or not available in PATH", display_name))?;
 
         if !output.status.success() {
-            return Err(eyre!("Docker is installed but not working properly"));
+            return Err(eyre!("{} is installed but not working properly", display_name));
         }
 
-        // Check if Docker daemon is running
-        let output = Command::new("docker")
+        // Check if daemon is running (info command)
+        let output = Command::new(runtime_cmd)
             .args(["info"])
             .output()
-            .map_err(|_| eyre!("Failed to check Docker daemon status"))?;
+            .map_err(|_| eyre!("Failed to check {} daemon status", display_name))?;
 
         if !output.status.success() {
-            return Err(eyre!("Docker daemon is not running. Please start Docker."));
+            return Err(eyre!("{} daemon is not running. Please start {}.", display_name, display_name));
         }
 
         Ok(())
@@ -257,10 +346,11 @@ networks:
         Ok(compose)
     }
 
-    /// Build Docker image for an instance
+    /// Build container image for an instance
     pub fn build_image(&self, instance_name: &str, _build_target: Option<&str>) -> Result<()> {
+        let display_name = self.runtime.display_name();
         print_status(
-            "DOCKER",
+            display_name,
             &format!("Building image for instance '{instance_name}'..."),
         );
 
@@ -268,16 +358,17 @@ networks:
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(eyre!("Docker build failed:\n{stderr}"));
+            return Err(eyre!("Container build failed:\n{stderr}"));
         }
 
-        print_status("DOCKER", "Image built successfully");
+        print_status(display_name, "Image built successfully");
         Ok(())
     }
 
-    /// Start instance using docker compose
+    /// Start instance using compose
     pub fn start_instance(&self, instance_name: &str) -> Result<()> {
-        print_status("DOCKER", &format!("Starting instance '{instance_name}'..."));
+        let display_name = self.runtime.display_name();
+        print_status(display_name, &format!("Starting instance '{instance_name}'..."));
 
         let output = self.run_compose_command(instance_name, vec!["up", "-d"])?;
 
@@ -287,15 +378,16 @@ networks:
         }
 
         print_status(
-            "DOCKER",
+            display_name,
             &format!("Instance '{instance_name}' started successfully"),
         );
         Ok(())
     }
 
-    /// Stop instance using docker compose
+    /// Stop instance using compose
     pub fn stop_instance(&self, instance_name: &str) -> Result<()> {
-        print_status("DOCKER", &format!("Stopping instance '{instance_name}'..."));
+        let display_name = self.runtime.display_name();
+        print_status(display_name, &format!("Stopping instance '{instance_name}'..."));
 
         let output = self.run_compose_command(instance_name, vec!["down"])?;
 
@@ -305,7 +397,7 @@ networks:
         }
 
         print_status(
-            "DOCKER",
+            display_name,
             &format!("Instance '{instance_name}' stopped successfully"),
         );
         Ok(())
@@ -380,13 +472,14 @@ networks:
 
     /// Remove instance containers and optionally volumes
     pub fn prune_instance(&self, instance_name: &str, remove_volumes: bool) -> Result<()> {
-        print_status("DOCKER", &format!("Pruning instance '{instance_name}'..."));
+        let display_name = self.runtime.display_name();
+        print_status(display_name, &format!("Pruning instance '{instance_name}'..."));
 
         // Check if workspace exists - if not, there's nothing to prune
         let workspace = self.project.instance_workspace(instance_name);
         if !workspace.exists() {
             print_status(
-                "DOCKER",
+                display_name,
                 &format!("No workspace found for instance '{instance_name}', nothing to prune"),
             );
             return Ok(());
@@ -396,7 +489,7 @@ networks:
         let compose_file = workspace.join("docker-compose.yml");
         if !compose_file.exists() {
             print_status(
-                "DOCKER",
+                display_name,
                 &format!(
                     "No docker-compose.yml found for instance '{instance_name}', nothing to prune"
                 ),
@@ -418,7 +511,7 @@ networks:
             // Don't fail if containers are already down
             if stderr.contains("No such container") || stderr.contains("not running") {
                 print_status(
-                    "DOCKER",
+                    display_name,
                     &format!("Instance '{instance_name}' containers already stopped"),
                 );
             } else {
@@ -426,7 +519,7 @@ networks:
             }
         } else {
             print_status(
-                "DOCKER",
+                display_name,
                 &format!("Instance '{instance_name}' pruned successfully"),
             );
         }
@@ -448,10 +541,11 @@ networks:
         Ok(())
     }
 
-    /// Remove Docker images associated with an instance
+    /// Remove container images associated with an instance
     pub fn remove_instance_images(&self, instance_name: &str) -> Result<()> {
+        let display_name = self.runtime.display_name();
         print_status(
-            "DOCKER",
+            display_name,
             &format!("Removing images for instance '{instance_name}'..."),
         );
 
@@ -463,16 +557,20 @@ networks:
         for image in [debug_image, release_image] {
             let output = self.run_docker_command(&["rmi", "-f", &image])?;
             if output.status.success() {
-                print_status("DOCKER", &format!("Removed image: {image}"));
+                print_status(display_name, &format!("Removed image: {image}"));
             }
         }
 
         Ok(())
     }
 
-    /// Get all Helix-related Docker images from the system
+    /// Get all Helix-related container images from the system
     pub fn get_helix_images() -> Result<Vec<String>> {
-        let output = Command::new("docker")
+        let runtime = Self::detect_runtime()
+            .ok_or_else(|| eyre!("No container runtime found"))?;
+        let runtime_cmd = runtime.command();
+
+        let output = Command::new(runtime_cmd)
             .args([
                 "images",
                 "--format",
@@ -481,7 +579,7 @@ networks:
                 "reference=helix-*",
             ])
             .output()
-            .map_err(|e| eyre!("Failed to list Docker images: {e}"))?;
+            .map_err(|e| eyre!("Failed to list container images: {e}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -498,32 +596,37 @@ networks:
         Ok(images)
     }
 
-    /// Remove all Helix-related Docker images from the system
+    /// Remove all Helix-related container images from the system
     pub fn clean_all_helix_images() -> Result<()> {
-        print_status("DOCKER", "Finding all Helix images on system...");
+        let runtime = Self::detect_runtime()
+            .ok_or_else(|| eyre!("No container runtime found"))?;
+        let runtime_cmd = runtime.command();
+        let display_name = runtime.display_name();
+
+        print_status(display_name, "Finding all Helix images on system...");
 
         let images = Self::get_helix_images()?;
 
         if images.is_empty() {
-            print_status("DOCKER", "No Helix images found to clean");
+            print_status(display_name, "No Helix images found to clean");
             return Ok(());
         }
 
         let count = images.len();
-        print_status("DOCKER", &format!("Found {count} Helix images to remove"));
+        print_status(display_name, &format!("Found {count} Helix images to remove"));
 
         for image in images {
-            let output = Command::new("docker")
+            let output = Command::new(runtime_cmd)
                 .args(["rmi", "-f", &image])
                 .output()
                 .map_err(|e| eyre!("Failed to remove image {image}: {e}"))?;
 
             if output.status.success() {
-                print_status("DOCKER", &format!("Removed image: {image}"));
+                print_status(display_name, &format!("Removed image: {image}"));
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 print_status(
-                    "DOCKER",
+                    display_name,
                     &format!("Warning: Failed to remove {image}: {stderr}"),
                 );
             }
@@ -534,7 +637,9 @@ networks:
 
     pub fn tag(&self, image_name: &str, registry_url: &str) -> Result<()> {
         let registry_image = format!("{registry_url}/{image_name}");
-        Command::new("docker")
+        let runtime_cmd = self.runtime.command();
+
+        Command::new(runtime_cmd)
             .arg("tag")
             .arg(image_name)
             .arg(&registry_image)
@@ -545,8 +650,11 @@ networks:
 
     pub fn push(&self, image_name: &str, registry_url: &str) -> Result<()> {
         let registry_image = format!("{registry_url}/{image_name}");
-        print_status("DOCKER", &format!("Pushing image: {registry_image}"));
-        let output = Command::new("docker")
+        let runtime_cmd = self.runtime.command();
+        let display_name = self.runtime.display_name();
+
+        print_status(display_name, &format!("Pushing image: {registry_image}"));
+        let output = Command::new(runtime_cmd)
             .arg("push")
             .arg(&registry_image)
             .output()?;

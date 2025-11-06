@@ -286,13 +286,14 @@ async fn generate_docker_files(
     instance_config: InstanceInfo<'_>,
 ) -> Result<()> {
     if !instance_config.should_build_docker_image() {
-        // Cloud instances don't need Docker files
+        // Cloud instances don't need container files
         return Ok(());
     }
 
-    print_status("DOCKER", "Generating Docker configuration...");
-
     let docker = DockerManager::new(project);
+    let display_name = docker.runtime().display_name();
+
+    print_status(display_name, "Generating container configuration...");
 
     // Generate Dockerfile
     let dockerfile_content = docker.generate_dockerfile(instance_name, instance_config.clone())?;
@@ -304,7 +305,7 @@ async fn generate_docker_files(
     let compose_path = project.docker_compose_path(instance_name);
     fs::write(&compose_path, compose_content)?;
 
-    print_success("Docker configuration generated");
+    print_success("Container configuration generated");
     Ok(())
 }
 
